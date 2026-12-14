@@ -1,5 +1,6 @@
-# 构建产物
-dist/
+# 构建产物(仅单文件交付物入库)
+dist/*
+!dist/human-proxy.exe
 bin/
 obj/
 *.pdb
@@ -23,3 +24,7 @@ __pycache__/
 # SQLite WAL 侧文件
 *.db3-shm
 *.db3-wal
+
+# 会话工作目录与临时日志
+.workbuddy/
+*.log
