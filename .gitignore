@@ -1,0 +1,25 @@
+# 构建产物
+dist/
+bin/
+obj/
+*.pdb
+*.user
+
+# 运行期日志
+*.log
+
+# 大体积二进制（可依 原始棋谱数据/*/数据来源与介绍.txt、内置引擎/uci参数说明.txt 中的来源重新获取）
+*.nnue
+原始棋谱数据/**/*.db3
+
+# 离线管线中间产物（可由 build_data.py 重新生成）
+data/games.bin
+data/games.jsonl
+
+# Python
+__pycache__/
+*.pyc
+
+# SQLite WAL 侧文件
+*.db3-shm
+*.db3-wal
