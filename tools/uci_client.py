@@ -255,6 +255,9 @@ def cmd_smoke(args):
     ok &= chk('uci -> uciok', buf and buf[-1] == 'uciok', '%d lines' % len(buf))
     ok &= chk('has id name', any(x.startswith('id name') for x in buf))
     ok &= chk('has Human options', any('HumanLevel' in x for x in buf))
+    ok &= chk('has EngineDepth option', any('option name EngineDepth ' in x and 'type spin' in x for x in buf))
+    ok &= chk('has delay range options', any('option name ResponseDelayMinMs ' in x for x in buf)
+              and any('option name ResponseDelayMaxMs ' in x for x in buf))
     e.send('isready')
     ok &= chk('isready', e.read_until('readyok', 10) is not None)
 
@@ -285,6 +288,49 @@ def cmd_smoke(args):
     ok &= chk('info has score+pv', any((' score cp ' in x or ' score mate ' in x) and ' pv ' in x for x in infos))
     if infos:
         print('         sample: ' + infos[-1][:120])
+
+    # 搜索深度上限: EngineDepth=4 -> go movetime 3000 应在 depth<=4 快速返回
+    e.send('setoption name EngineDepth value 4')
+    e.send('position startpos')
+    mark = len(e.lines)
+    t0 = time.time()
+    e.send('go movetime 3000')
+    line = e.read_until('bestmove', 15)
+    dt = (time.time() - t0) * 1000
+    depths = []
+    for x in e.lines[mark:]:
+        if x.startswith('info ') and ' depth ' in x:
+            for i, tk in enumerate(x.split()):
+                if tk == 'depth' and i + 1 < len(x.split()):
+                    try: depths.append(int(x.split()[i + 1]))
+                    except Exception: pass
+    ok &= chk('EngineDepth caps search depth', line is not None and depths and max(depths) <= 4 and dt < 2000,
+              'maxdepth=%s %.0fms %s' % (max(depths) if depths else '-', dt, line or ''))
+    e.send('setoption name EngineDepth value 0')
+
+    # 随机出招延时: [t1,t2] 毫秒, 每步返回 bestmove 前叠加
+    e.send('setoption name ResponseDelayMinMs value 300')
+    e.send('setoption name ResponseDelayMaxMs value 500')
+    dts = []
+    for _ in range(3):
+        e.send('position startpos')
+        t0 = time.time()
+        e.send('go movetime 60')
+        line = e.read_until('bestmove', 15)
+        dts.append((time.time() - t0) * 1000)
+    ok &= chk('random delay in [300,500]ms', line is not None and all(300 <= x <= 1200 for x in dts),
+              'samples=%s' % ','.join('%.0f' % x for x in dts))
+    # 直通模式同样生效
+    e.send('setoption name HumanProxy value false')
+    e.send('position startpos')
+    t0 = time.time()
+    e.send('go movetime 60')
+    line = e.read_until('bestmove', 15)
+    dtp = (time.time() - t0) * 1000
+    ok &= chk('random delay in passthrough', line is not None and 300 <= dtp <= 1200, '%.0fms' % dtp)
+    e.send('setoption name HumanProxy value true')
+    e.send('setoption name ResponseDelayMinMs value 0')
+    e.send('setoption name ResponseDelayMaxMs value 0')
 
     # stop 语义
     e.send('position startpos')

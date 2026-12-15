@@ -13,7 +13,7 @@ namespace HumanProxy
     public static class Program
     {
         public const string AppName = "human-proxy";
-        public const string Version = "0.1.2";
+        public const string Version = "0.1.3";
 
         static ProxyConfig cfg;
         static OpeningBook book;
@@ -891,12 +891,67 @@ namespace HumanProxy
             if (EngineUsable()) e.StopSearch();
         }
 
+        // ---- 出招随机延时(v0.1.3) ----
+        static readonly object delayLock = new object();
+        static Random delayRng;
+
+        static int NextExtraDelayMs()
+        {
+            int lo = cfg.DelayLo, hi = cfg.DelayHi;
+            if (hi <= 0) return 0;
+            lock (delayLock)
+            {
+                if (delayRng == null)
+                    delayRng = cfg.RandomSeed != 0
+                        ? new Random(cfg.RandomSeed ^ 0x5F3759DF)
+                        : new Random(Environment.TickCount ^ (int)DateTime.Now.Ticks);
+                if (hi <= lo) return lo;
+                return lo + delayRng.Next(hi - lo + 1);
+            }
+        }
+
+        static void SleepDelay(int ms)
+        {
+            int end = Environment.TickCount + ms;
+            while (!quitting)
+            {
+                int left = end - Environment.TickCount;
+                if (left <= 0) break;
+                Thread.Sleep(left > 20 ? 20 : left);
+            }
+        }
+
         static void Reply(Move m, string mode)
         {
-            if (cfg != null && cfg.ResponseDelayMs > 0) Thread.Sleep(cfg.ResponseDelayMs);
+            int extra = NextExtraDelayMs();
+            int delay = (cfg != null ? cfg.ResponseDelayMs : 0) + extra;
+            if (delay > 0)
+            {
+                if (cfg != null && cfg.DecisionTrace) Trace("delay " + delay + "ms (base=" + cfg.ResponseDelayMs + " rand=" + extra + ")");
+                SleepDelay(delay);
+            }
             string s = "bestmove " + (m.IsNull ? "0000" : m.ToString());
             Write(s);
             Trace("reply " + s + " mode=" + mode);
+        }
+
+        /// 内置引擎搜索深度上限: EngineDepth>0 时给 go 行追加 depth N(取 EngineDepth 与棋软 go depth 的较小值)
+        static string ApplyDepthLimit(string cmd, GoParams go)
+        {
+            if (cmd == null || cfg == null || cfg.EngineDepth <= 0) return cmd;
+            if (go != null && go.Infinite) return cmd; // go infinite 必须以 stop 结束, 不能靠 depth 提前收尾
+            int d = cfg.EngineDepth;
+            if (go != null && go.Depth > 0 && go.Depth < d) d = go.Depth;
+            string[] parts = cmd.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (parts[i] == "depth") { i++; continue; }
+                if (sb.Length > 0) sb.Append(' ');
+                sb.Append(parts[i]);
+            }
+            sb.Append(" depth ").Append(d.ToString(CultureInfo.InvariantCulture));
+            return sb.ToString();
         }
 
         // 思考过程 info 透传: 引擎搜索期间的 info(depth/score/pv/...) 原样转给棋软
@@ -939,6 +994,7 @@ namespace HumanProxy
             else if (go.WTime > 0 || go.BTime > 0) guardMs = 60000;
             else if (go.Depth > 0 || go.Nodes > 0) guardMs = 30000;
             if (go.Depth > 0 || go.Nodes > 0) cmd = goLine + " movetime 30000";
+            cmd = ApplyDepthLimit(cmd, go);
             long infoTicket = InfoForwardOn(e);
             bool ok;
             try
@@ -984,6 +1040,7 @@ namespace HumanProxy
                 if (go.Depth > 0 || go.Nodes > 0) cmd = goLine + " movetime 30000";
                 waitMs = 3600000;
             }
+            cmd = ApplyDepthLimit(cmd, go);
             // 每次搜索前同步当前局面, 避免 position 早到/重启后丢失
             long infoTicket = InfoForwardOn(e);
             bool ok;

@@ -22,8 +22,11 @@ namespace HumanProxy
         public double BetaScale = 1.0;     // 标定旋钮(ini only)
         public double LambdaScale = 1.0;   // 标定旋钮(ini only)
         public int StartTimeoutMs = 10000;
+        public int EngineDepth = 0;        // 内置引擎搜索深度上限; 0 = 不限制
         public int MoveOverhead = 30;
-        public int ResponseDelayMs = 0;
+        public int ResponseDelayMs = 0;    // 固定基础延时(ms)
+        public int ResponseDelayMinMs = 0; // 额外随机延时下界(ms)
+        public int ResponseDelayMaxMs = 0; // 额外随机延时上界(ms)
         public bool DecisionTrace = false;
         public bool PreferExternalData = true;
         public int RandomSeed = 0;
@@ -33,8 +36,13 @@ namespace HumanProxy
 
         public static readonly string[] OwnOptionNames = new string[]
         {
-            "HumanProxy", "HumanLevel", "HumanStyle", "HumanNoise", "HumanEnginePath", "HumanLogFile"
+            "HumanProxy", "HumanLevel", "HumanStyle", "HumanNoise", "HumanEnginePath", "HumanLogFile",
+            "EngineDepth", "ResponseDelayMinMs", "ResponseDelayMaxMs"
         };
+
+        /// 额外随机延时区间(自动纠正 t1 > t2 的写法, 返回闭区间 [lo, hi])
+        public int DelayLo { get { return Math.Min(ResponseDelayMinMs, ResponseDelayMaxMs); } }
+        public int DelayHi { get { return Math.Max(ResponseDelayMinMs, ResponseDelayMaxMs); } }
 
         // ---- 派生量(§5.8.2) ----
         public double L { get { return Clamp01(HumanLevel / 100.0); } }
@@ -65,6 +73,9 @@ namespace HumanProxy
                 case "HumanNoise": HumanNoise = ParseSpin(value, 0, 100, HumanNoise); return true;
                 case "HumanEnginePath": EnginePath = value == null ? "" : value.Trim(); return true;
                 case "HumanLogFile": LogFile = value == null ? "" : value.Trim(); return true;
+                case "EngineDepth": EngineDepth = ParseSpin(value, 0, 64, EngineDepth); return true;
+                case "ResponseDelayMinMs": ResponseDelayMinMs = ParseSpin(value, 0, 60000, ResponseDelayMinMs); return true;
+                case "ResponseDelayMaxMs": ResponseDelayMaxMs = ParseSpin(value, 0, 60000, ResponseDelayMaxMs); return true;
             }
             error = "unknown own option";
             return false;
@@ -135,7 +146,10 @@ namespace HumanProxy
                 case "lambdascale": LambdaScale = ParseFloat(v, LambdaScale); break;
                 case "starttimeoutms": StartTimeoutMs = ParseSpin(v, 1000, 120000, StartTimeoutMs); break;
                 case "moveoverhead": MoveOverhead = ParseSpin(v, 0, 5000, MoveOverhead); break;
+                case "depth": case "enginedepth": EngineDepth = ParseSpin(v, 0, 64, EngineDepth); break;
                 case "responsedelayms": ResponseDelayMs = ParseSpin(v, 0, 10000, ResponseDelayMs); break;
+                case "responsedelayminms": case "delayminms": ResponseDelayMinMs = ParseSpin(v, 0, 60000, ResponseDelayMinMs); break;
+                case "responsedelaymaxms": case "delaymaxms": ResponseDelayMaxMs = ParseSpin(v, 0, 60000, ResponseDelayMaxMs); break;
                 case "decisiontrace": DecisionTrace = ParseBool(v); break;
                 case "preferexternaldata": PreferExternalData = ParseBool(v); break;
                 case "randomseed": RandomSeed = ParseSpin(v, 0, int.MaxValue, 0); break;
@@ -157,6 +171,9 @@ namespace HumanProxy
                 kv["HumanLevel"] = HumanLevel.ToString(CultureInfo.InvariantCulture);
                 kv["HumanStyle"] = HumanStyle.ToString(CultureInfo.InvariantCulture);
                 kv["HumanNoise"] = HumanNoise.ToString(CultureInfo.InvariantCulture);
+                kv["EngineDepth"] = EngineDepth.ToString(CultureInfo.InvariantCulture);
+                kv["ResponseDelayMinMs"] = ResponseDelayMinMs.ToString(CultureInfo.InvariantCulture);
+                kv["ResponseDelayMaxMs"] = ResponseDelayMaxMs.ToString(CultureInfo.InvariantCulture);
                 List<string> done = new List<string>();
                 for (int i = 0; i < lines.Count; i++)
                 {
@@ -192,6 +209,9 @@ namespace HumanProxy
             sb.Append("option name HumanNoise type spin default 30 min 0 max 100\n");
             sb.Append("option name HumanEnginePath type string default ").Append(string.IsNullOrEmpty(EnginePath) ? "<auto>" : EnginePath).Append('\n');
             sb.Append("option name HumanLogFile type string default ").Append(string.IsNullOrEmpty(LogFile) ? "<empty>" : LogFile).Append('\n');
+            sb.Append("option name EngineDepth type spin default ").Append(EngineDepth.ToString(CultureInfo.InvariantCulture)).Append(" min 0 max 64\n");
+            sb.Append("option name ResponseDelayMinMs type spin default ").Append(ResponseDelayMinMs.ToString(CultureInfo.InvariantCulture)).Append(" min 0 max 60000\n");
+            sb.Append("option name ResponseDelayMaxMs type spin default ").Append(ResponseDelayMaxMs.ToString(CultureInfo.InvariantCulture)).Append(" min 0 max 60000\n");
             return sb.ToString();
         }
     }

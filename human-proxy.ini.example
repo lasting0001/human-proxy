@@ -10,6 +10,7 @@
 ; 推荐留空; 配置了但文件不存在时也会自动回退。
 Path =
 StartTimeoutMs = 10000
+Depth = 0                ; 内置引擎搜索深度上限(0=不限制, 1..64); 也可用 UCI 选项 EngineDepth 设置
 
 [proxy]
 HumanProxy  = 1          ; 1 = 启用拟人；0 = 完全直通引擎(对照用)
@@ -18,7 +19,9 @@ HumanStyle  = 50         ; 0..100 棋风 0 稳健 <-> 100 激进
 HumanNoise  = 30         ; 0..100 随机性/失误率
 MultiPVMax  = 16         ; 采样候选上限 6..64
 MoveOverhead = 30        ; 安全余量(ms)
-ResponseDelayMs = 0      ; >0 时人为延迟出招(仅人机娱乐场景)
+ResponseDelayMs = 0      ; 固定基础延时(ms), 在随机延时之外额外叠加
+ResponseDelayMinMs = 0   ; 随机出招延时下界 t1(ms), 每次回 bestmove 前均匀随机等待 [t1,t2]
+ResponseDelayMaxMs = 0   ; 随机出招延时上界 t2(ms), 如 200/800 表示每步额外等 200~800ms
 RandomSeed  = 0          ; 0 = 随机; 固定值用于复现
 PersistOptions = 0       ; 1 = setoption 写入本文件(命令行直连时有用)
 

@@ -23,7 +23,7 @@
 
 1. 把 `dist\human-proxy.exe` 放到任意目录（建议与引擎同级或同级 `内置引擎\`）。
 2. 棋软里添加 UCI 引擎，路径指向 `human-proxy.exe`。
-3. 引擎设置里可见 `HumanProxy / HumanLevel / HumanStyle / HumanNoise` 四个拟人参数，以及内置引擎的全部原厂选项。
+3. 引擎设置里可见 `HumanProxy / HumanLevel / HumanStyle / HumanNoise` 四个拟人参数、`EngineDepth / ResponseDelayMinMs / ResponseDelayMaxMs` 三个出招控制参数，以及内置引擎的全部原厂选项。
 4. 引擎路径可用 ini 的 `[engine] Path` 或 UCI 选项 `HumanEnginePath` 指定（不给则自动在 exe 同目录、`内置引擎\`、上级目录查找 `Pikafish*.exe`）。
 
 无需安装任何运行时（除 Windows 自带的 .NET Framework 4.x）。
@@ -38,6 +38,18 @@
 | `HumanNoise` | 30 | 随机性/失误率：尾部采样概率 = 0.35 × Noise% |
 
 > 只有这 3 个调效果参数是有意的：拟人的可感知维度只有"多接近最优/偏好什么棋/多不可预测"三轴，再加参数只会互相打架。
+
+## 出招控制参数（v0.1.3）
+
+| 选项 | ini 键 | 默认 | 含义 |
+|---|---|---|---|
+| `EngineDepth` | `[engine] Depth` | 0 | 内置引擎搜索深度上限（0 = 不限制，1..64）。>0 时给引擎 `go` 追加 `depth N`，棋软自带更小的 `go depth` 时取较小值；`go infinite` 不受影响，仍等 `stop` 结束。拟人模式与直通模式都生效 |
+| `ResponseDelayMinMs` | `[proxy] ResponseDelayMinMs` | 0 | 每次回 `bestmove` 前的额外随机延时下界 t1（ms，0..60000） |
+| `ResponseDelayMaxMs` | `[proxy] ResponseDelayMaxMs` | 0 | 每次回 `bestmove` 前的额外随机延时上界 t2（ms，0..60000） |
+
+- 每步实际延时 = `ResponseDelayMs`（固定基础，默认 0）+ `[t1, t2]` 内的均匀随机整数毫秒（闭区间）。`t1 > t2` 时自动按 `[t2, t1]` 处理。
+- 随机延时对所有返回路径生效（拟人、直通、无引擎降级、回退着法），在写出 `bestmove` 之前等待；`quit` 会立即中断等待。
+- 延时只在返回棋软前发生，不影响引擎搜索预算与时限；若棋软给每步设了很紧的时钟，请把 `t2` 控制在余量内。
 
 ## 实测数据（299 个真实局面 + 自对弈）
 
@@ -113,6 +125,12 @@ perft(1..3) = 44 / 1920 / 79666，走法生成与 Python 参考实现逐项一�
 - 注意：面板里的评分与 PV 来自内置引擎，最终落子由拟人采样决定，可能与 PV 首选不同——这是拟人的预期行为，不是显示错误。
 
 老版本升级后需重启棋软或重新加载引擎进程，正在运行的旧进程不会自动替换。
+
+## 搜索深度上限与随机出招延时（v0.1.3 起）
+
+- **搜索深度**：`EngineDepth`（UCI 选项）/ ini `[engine] Depth`（默认 0=不限）。设为 N 后每步给引擎 `go` 追加 `depth N`，到达深度立即返回，适合"固定深度、弱化引擎计算量"的人机场景；`go depth D` 时取 `min(D, N)`，`go infinite` 保持原语义。
+- **随机延时**：`ResponseDelayMinMs` / `ResponseDelayMaxMs`（UCI 选项与 ini 同名），每次写 `bestmove` 前额外等 `[t1,t2]` 毫秒的均匀随机时间，再叠加原有固定 `ResponseDelayMs`；拟人/直通/降级回退路径全部生效。
+- `tools/uci_client.py smoke` 已覆盖：选项声明存在、深度上限生效且不拖慢、随机延时落在区间内、直通模式延时同样生效。
 
 ## 已知限制
 
