@@ -22,6 +22,7 @@ MoveOverhead = 30        ; 安全余量(ms)
 ResponseDelayMs = 0      ; 固定基础延时(ms), 在随机延时之外额外叠加
 ResponseDelayMinMs = 0   ; 随机出招延时下界 t1(ms), 每次回 bestmove 前均匀随机等待 [t1,t2]
 ResponseDelayMaxMs = 0   ; 随机出招延时上界 t2(ms), 如 200/800 表示每步额外等 200~800ms
+                         ; v0.1.4: 总耗时(搜索+延时)自动限制在棋软时限-300ms 内, 时间不够时延时自动截断
 RandomSeed  = 0          ; 0 = 随机; 固定值用于复现
 PersistOptions = 0       ; 1 = setoption 写入本文件(命令行直连时有用)
 

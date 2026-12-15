@@ -308,31 +308,60 @@ def cmd_smoke(args):
               'maxdepth=%s %.0fms %s' % (max(depths) if depths else '-', dt, line or ''))
     e.send('setoption name EngineDepth value 0')
 
-    # 随机出招延时: [t1,t2] 毫秒, 每步返回 bestmove 前叠加
+    # 随机出招延时: [t1,t2] 毫秒, 但必须为棋软时限留出 300ms 冗余
     e.send('setoption name ResponseDelayMinMs value 300')
     e.send('setoption name ResponseDelayMaxMs value 500')
     dts = []
     for _ in range(3):
         e.send('position startpos')
         t0 = time.time()
-        e.send('go movetime 60')
+        e.send('go movetime 1200')
         line = e.read_until('bestmove', 15)
         dts.append((time.time() - t0) * 1000)
-    ok &= chk('random delay in [300,500]ms', line is not None and all(300 <= x <= 1200 for x in dts),
+    ok &= chk('random delay within budget (<= 900ms)', line is not None and all(300 <= x <= 950 for x in dts),
               'samples=%s' % ','.join('%.0f' % x for x in dts))
-    # 直通模式同样生效
+
+    # 短 movetime 下延时必须被截断, 不得让总耗时超过棋软时限
+    e.send('setoption name ResponseDelayMinMs value 500')
+    e.send('setoption name ResponseDelayMaxMs value 800')
+    e.send('position startpos')
+    t0 = time.time()
+    e.send('go movetime 200')
+    line = e.read_until('bestmove', 5)
+    dtc = (time.time() - t0) * 1000
+    ok &= chk('delay capped by movetime (<= 200ms)', line is not None and dtc <= 200,
+              '%.0fms %s' % (dtc, line or ''))
+
+    # 直通模式同样生效(含时限约束)
+    e.send('setoption name ResponseDelayMinMs value 300')
+    e.send('setoption name ResponseDelayMaxMs value 500')
     e.send('setoption name HumanProxy value false')
     e.send('position startpos')
     t0 = time.time()
-    e.send('go movetime 60')
+    e.send('go movetime 1200')
     line = e.read_until('bestmove', 15)
     dtp = (time.time() - t0) * 1000
-    ok &= chk('random delay in passthrough', line is not None and 300 <= dtp <= 1200, '%.0fms' % dtp)
+    ok &= chk('random delay in passthrough within budget', line is not None and 300 <= dtp <= 950, '%.0fms' % dtp)
     e.send('setoption name HumanProxy value true')
+
+    # 延时等待期间收到 stop: 立即回 bestmove, 不再等完剩余延时
+    e.send('setoption name EngineDepth value 4')
+    e.send('setoption name ResponseDelayMinMs value 1500')
+    e.send('setoption name ResponseDelayMaxMs value 1500')
+    e.send('position startpos')
+    e.send('go movetime 5000')
+    time.sleep(0.3)
+    t0 = time.time()
+    e.send('stop')
+    line = e.read_until('bestmove', 5)
+    dts2 = (time.time() - t0) * 1000
+    ok &= chk('stop during delay -> prompt bestmove (< 300ms)', line is not None and dts2 < 300,
+              '%.0fms %s' % (dts2, line or ''))
+    e.send('setoption name EngineDepth value 0')
     e.send('setoption name ResponseDelayMinMs value 0')
     e.send('setoption name ResponseDelayMaxMs value 0')
 
-    # stop 语义
+    # stop 语义: 搜索中 stop -> 立即 bestmove
     e.send('position startpos')
     e.send('go infinite')
     time.sleep(0.25)
@@ -340,7 +369,16 @@ def cmd_smoke(args):
     e.send('stop')
     line = e.read_until('bestmove', 10)
     dt = (time.time() - t0) * 1000
-    ok &= chk('stop -> bestmove', line is not None, '%.0fms %s' % (dt, line or ''))
+    ok &= chk('stop -> bestmove', line is not None and dt < 500, '%.0fms %s' % (dt, line or ''))
+
+    # go 后立即 stop(可能早于引擎开始搜索): 仍必须回 bestmove
+    e.send('position startpos')
+    t0 = time.time()
+    e.send('go infinite')
+    e.send('stop')
+    line = e.read_until('bestmove', 5)
+    dte = (time.time() - t0) * 1000
+    ok &= chk('immediate stop -> bestmove', line is not None and dte < 1000, '%.0fms %s' % (dte, line or ''))
 
     # 连续两次 go
     e.send('position startpos')

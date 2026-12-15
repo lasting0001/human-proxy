@@ -10,10 +10,43 @@ using System.Threading;
 
 namespace HumanProxy
 {
+    /// 单轮 go 的搜索会话: 局面/历史快照 + 时限 + 延时预算 + stop 信号
+    internal sealed class SearchSession
+    {
+        public long Id;
+        public int GoStartTick;
+        public int HardLimitMs;      // 棋软给出的硬时限(ms); 0 = 无时限(infinite/无时钟)
+        public int DeadlineTick;     // 必须在此 tick 前写出 bestmove = GoStartTick + HardLimitMs - ReserveMs
+        public bool HasDeadline;
+        public int PlannedDelayMs;   // 本步计划的额外延时(固定基础+随机)
+        public int AllowedDelayMs;   // 扣除搜索预算后可用的延时上限
+        public Board Board;
+        public List<Move> History;
+        public GoParams Go;
+        public string GoLine;
+        public volatile bool StopRequested;
+        public volatile bool Cancelled;
+        public readonly ManualResetEventSlim StopEvt = new ManualResetEventSlim(false);
+        public int Replied;
+
+        public int DeadlineLeftMs()
+        {
+            if (!HasDeadline) return int.MaxValue;
+            return DeadlineTick - Environment.TickCount;
+        }
+    }
+
     public static class Program
     {
         public const string AppName = "human-proxy";
-        public const string Version = "0.1.3";
+        public const string Version = "0.1.4";
+
+        // 距棋软硬时限保留的冗余(ms): 搜索+额外延时都必须在此之前收尾
+        public const int TimeReserveMs = 300;
+        // 内部再预留的收尾时间(ms): 引擎 movetime 计时粒度 + 决策 + 写管道
+        public const int PlanGuardMs = 60;
+        // 任何情况下至少留给引擎的搜索时间(ms)
+        public const int MinSearchMs = 30;
 
         static ProxyConfig cfg;
         static OpeningBook book;
@@ -24,6 +57,9 @@ namespace HumanProxy
         static readonly List<Move> history = new List<Move>();
         static readonly object replyLock = new object();
         static Thread searchThread;
+        static readonly object sessionLock = new object();
+        static SearchSession currentSession;
+        static long sessionSeq;
         static volatile bool quitting;
         static volatile bool engineAvailable;
         static int lastMultiPv = -1;
@@ -857,38 +893,97 @@ namespace HumanProxy
         static void OnGo(string line, string[] tok)
         {
             GoParams go = GoParams.Parse(tok);
+            int goStart = Environment.TickCount;
+            // 快照当前局面/历史: 旧搜索线程收尾或 GUI 早到的 position 不会影响本轮决策
+            Board snapBoard = board.Clone();
+            List<Move> snapHist = new List<Move>(history);
 
-            if (searchThread != null && searchThread.IsAlive)
+            // 搜索中再次收到 go: 视为对上一轮的隐式 stop, 先让旧线程立即出招收尾, 保证两条 bestmove 顺序
+            SearchSession old = currentSession;
+            Thread oldThread = searchThread;
+            if (old != null) RequestStop(old, true);
+            if (oldThread != null && oldThread.IsAlive)
             {
-                Log("go received while searching -> implicit stop");
-                UciEngine e = engine;
-                if (EngineUsable()) e.StopSearch();
-                searchThread.Join(500);
+                if (!oldThread.Join(500))
+                {
+                    if (old != null) old.Cancelled = true;
+                    Log("previous search still alive after 500ms, suppress its late reply");
+                }
             }
 
-            string goLine = line;
-            searchThread = new Thread(delegate()
+            // 硬时限: movetime 优先, 否则取行棋方剩余时钟; infinite 不设时限(由 stop 结束)
+            int hardLimit = 0;
+            if (!go.Infinite)
+            {
+                if (go.MoveTime > 0) hardLimit = go.MoveTime;
+                else
+                {
+                    int remain = snapBoard.Side == 0 ? go.WTime : go.BTime;
+                    if (go.WTime >= 0 || go.BTime >= 0)
+                    {
+                        // 时钟模式(即使剩余为 0 也按 1ms 处理): 避免把 0 时钟原样传给引擎导致其无限思考
+                        if (remain < 1) remain = 1;
+                        hardLimit = remain;
+                    }
+                }
+            }
+
+            SearchSession s = new SearchSession();
+            s.Id = Interlocked.Increment(ref sessionSeq);
+            s.GoStartTick = goStart;
+            s.HardLimitMs = hardLimit;
+            s.HasDeadline = hardLimit > 0;
+            if (s.HasDeadline) s.DeadlineTick = goStart + hardLimit - TimeReserveMs - PlanGuardMs;
+            s.PlannedDelayMs = (cfg != null ? cfg.ResponseDelayMs : 0) + NextExtraDelayMs();
+            s.AllowedDelayMs = s.PlannedDelayMs;
+            s.Board = snapBoard;
+            s.History = snapHist;
+            s.Go = go;
+            s.GoLine = line;
+            lock (sessionLock) { currentSession = s; }
+
+            Thread t = new Thread(delegate()
             {
                 try
                 {
                     initDone.Wait();
-                    if (cfg.Passthrough || !EngineUsable()) PassthroughSearch(goLine, go);
-                    else HumanSearch(goLine, go);
+                    if (s.StopRequested || s.Cancelled) { FallbackReply(s, "stopped-before-search"); return; }
+                    if (cfg.Passthrough || !EngineUsable()) PassthroughSearch(s);
+                    else HumanSearch(s);
                 }
                 catch (Exception ex)
                 {
                     Log("search error: " + ex);
-                    try { FallbackReply("search-error"); } catch { }
+                    try { FallbackReply(s, "search-error"); } catch { }
+                }
+                finally
+                {
+                    try { s.StopEvt.Dispose(); } catch { }
                 }
             });
-            searchThread.IsBackground = true;
-            searchThread.Start();
+            t.IsBackground = true;
+            t.Name = "proxy-search-" + s.Id;
+            searchThread = t;
+            t.Start();
         }
 
         static void OnStop()
         {
-            UciEngine e = engine;
-            if (EngineUsable()) e.StopSearch();
+            SearchSession s = currentSession;
+            if (s == null) return;
+            RequestStop(s, true);
+        }
+
+        static void RequestStop(SearchSession s, bool sendEngineStop)
+        {
+            if (s == null) return;
+            s.StopRequested = true;
+            try { s.StopEvt.Set(); } catch { }
+            if (sendEngineStop)
+            {
+                UciEngine e = engine;
+                if (EngineUsable()) e.StopSearch();
+            }
         }
 
         // ---- 出招随机延时(v0.1.3) ----
@@ -910,10 +1005,10 @@ namespace HumanProxy
             }
         }
 
-        static void SleepDelay(int ms)
+        static void SleepDelay(SearchSession s, int ms)
         {
             int end = Environment.TickCount + ms;
-            while (!quitting)
+            while (!quitting && !s.StopRequested && !s.Cancelled)
             {
                 int left = end - Environment.TickCount;
                 if (left <= 0) break;
@@ -921,18 +1016,46 @@ namespace HumanProxy
             }
         }
 
-        static void Reply(Move m, string mode)
+        /// 本步延时上限: 总耗时(搜索+延时)不超过棋软时限-300ms; stop 立即取消延时
+        static int EffectiveDelayMs(SearchSession s, out bool cappedByDeadline)
         {
-            int extra = NextExtraDelayMs();
-            int delay = (cfg != null ? cfg.ResponseDelayMs : 0) + extra;
-            if (delay > 0)
+            cappedByDeadline = false;
+            int delay = s.PlannedDelayMs;
+            if (delay <= 0) return 0;
+            if (s.StopRequested) return 0;
+            int allowed = s.AllowedDelayMs;
+            if (allowed < 0) allowed = 0;
+            if (delay > allowed) delay = allowed;
+            if (delay > 0 && s.HasDeadline)
             {
-                if (cfg != null && cfg.DecisionTrace) Trace("delay " + delay + "ms (base=" + cfg.ResponseDelayMs + " rand=" + extra + ")");
-                SleepDelay(delay);
+                int left = s.DeadlineTick - Environment.TickCount;
+                if (left < delay) { delay = left; cappedByDeadline = true; }
             }
-            string s = "bestmove " + (m.IsNull ? "0000" : m.ToString());
-            Write(s);
-            Trace("reply " + s + " mode=" + mode);
+            if (delay < 0) delay = 0;
+            return delay;
+        }
+
+        static void Reply(SearchSession s, Move m, string mode)
+        {
+            if (s == null) return;
+            if (s.Cancelled) { Trace("suppressed reply mode=" + mode); return; }
+            if (Interlocked.Exchange(ref s.Replied, 1) != 0) return; // 每轮 go 只回一条 bestmove
+            bool capped;
+            int delay = EffectiveDelayMs(s, out capped);
+            if (cfg != null && cfg.DecisionTrace)
+            {
+                if (delay > 0)
+                    Trace("delay " + delay + "ms (base=" + cfg.ResponseDelayMs + " planned=" + s.PlannedDelayMs
+                        + " allowed=" + s.AllowedDelayMs + (capped ? " capped" : "") + ")");
+                else if (s.PlannedDelayMs > 0)
+                    Trace("delay 0ms (planned=" + s.PlannedDelayMs + " allowed=" + s.AllowedDelayMs
+                        + (s.StopRequested ? " stopped" : (s.HasDeadline ? " deadline" : "")) + ")");
+            }
+            if (delay > 0) SleepDelay(s, delay);
+            if (s.Cancelled) return;
+            string text = "bestmove " + (m.IsNull ? "0000" : m.ToString());
+            Write(text);
+            Trace("reply " + text + " mode=" + mode);
         }
 
         /// 内置引擎搜索深度上限: EngineDepth>0 时给 go 行追加 depth N(取 EngineDepth 与棋软 go depth 的较小值)
@@ -976,69 +1099,193 @@ namespace HumanProxy
             if (e.InfoToken == ticket) e.ForwardInfo = false;
         }
 
-        /// 直通模式: 引擎说什么就是什么
-        static void PassthroughSearch(string goLine, GoParams go)
+        /// 改写 go 命令里的某个键值(如 movetime), 其余字段保持原样
+        static string SetGoOption(string cmd, string key, int value)
         {
+            if (cmd == null) return cmd;
+            string[] parts = cmd.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            StringBuilder sb = new StringBuilder();
+            bool replaced = false;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (parts[i] == key)
+                {
+                    if (sb.Length > 0) sb.Append(' ');
+                    sb.Append(key).Append(' ').Append(value.ToString(CultureInfo.InvariantCulture));
+                    if (i + 1 < parts.Length) i++;
+                    replaced = true;
+                    continue;
+                }
+                if (sb.Length > 0) sb.Append(' ');
+                sb.Append(parts[i]);
+            }
+            if (!replaced)
+            {
+                if (sb.Length > 0) sb.Append(' ');
+                sb.Append(key).Append(' ').Append(value.ToString(CultureInfo.InvariantCulture));
+            }
+            return sb.ToString();
+        }
+
+        /// 拟人/直通共用: 在时限内把总预算拆成 [搜索预算, 延时预算], 保证 搜索+延时 <= 时限-300ms
+        /// 返回搜索预算(ms); totalBudget 为拟人模式 TimeManager 结果(<=0 表示无限/深度模式不拆分)
+        static int PlanBudget(SearchSession s, int totalBudget, out int allowedDelay)
+        {
+            int delayWant = s.PlannedDelayMs;
+            if (totalBudget > 0)
+            {
+                int budget = totalBudget;
+                if (s.HasDeadline)
+                {
+                    int left = s.DeadlineLeftMs();
+                    if (left < budget) budget = left;
+                }
+                if (budget < MinSearchMs) budget = MinSearchMs;
+                int searchBudget = budget - delayWant;
+                if (searchBudget < MinSearchMs) searchBudget = MinSearchMs;
+                int delayAllowed = budget - searchBudget;
+                if (delayAllowed < 0) delayAllowed = 0;
+                if (delayAllowed > delayWant) delayAllowed = delayWant;
+                allowedDelay = delayAllowed;
+                return searchBudget;
+            }
+            // 无限/深度模式: 不拆搜索预算, 延时仍受硬时限约束(Reply 中按 deadline 截断)
+            allowedDelay = delayWant;
+            return 0;
+        }
+
+        /// 引擎等待: 监听 stop 事件, stop 后给引擎短暂收尾时间再取快照
+        static bool WaitEngineBestMove(UciEngine e, SearchSession s, int waitMs)
+        {
+            bool ok = e.WaitBestMove(waitMs, s.StopEvt.WaitHandle);
+            if (ok) return true;
+            if (s.StopRequested)
+            {
+                // stop 已由协议线程发给引擎; 最多再等 200ms 让引擎吐出 bestmove/最新快照
+                ok = e.WaitBestMove(200);
+                if (!ok)
+                {
+                    // 兜底: stop 可能早于 go 到达引擎而被忽略, 这里补发一次
+                    e.StopSearch();
+                    ok = e.WaitBestMove(300);
+                }
+                return ok;
+            }
+            e.StopSearch();
+            return e.WaitBestMove(300);
+        }
+
+        /// 直通模式: 引擎说什么就是什么
+        static void PassthroughSearch(SearchSession s)
+        {
+            Board b = s.Board;
+            GoParams go = s.Go;
+            if (s.StopRequested || s.Cancelled) { FallbackReply(s, "stopped"); return; }
             EnsureEngine();
             if (!EngineUsable())
             {
-                FallbackReply("passthrough-nogine");
+                FallbackReply(s, "passthrough-nogine");
                 return;
             }
+            if (s.StopRequested || s.Cancelled) { FallbackReply(s, "stopped"); return; }
             UciEngine e = engine;
             e.ResetSearch(1);
             if (lastMultiPv != 1) { e.SetOption("MultiPV", "1"); lastMultiPv = 1; }
-            string cmd = goLine;
+            string cmd = s.GoLine;
             int guardMs = 0;
+            bool clockGiven = go.WTime >= 0 || go.BTime >= 0;
             if (go.MoveTime > 0) guardMs = go.MoveTime + 3000;
-            else if (go.WTime > 0 || go.BTime > 0) guardMs = 60000;
+            else if (clockGiven) guardMs = 60000;
             else if (go.Depth > 0 || go.Nodes > 0) guardMs = 30000;
-            if (go.Depth > 0 || go.Nodes > 0) cmd = goLine + " movetime 30000";
+            if (go.Depth > 0 || go.Nodes > 0) cmd = s.GoLine + " movetime 30000";
+            if (go.MoveTime > 0 && s.HasDeadline && !go.Infinite)
+            {
+                // movetime 直通: 同样为额外延时留出预算并保持 300ms 冗余
+                int total = s.DeadlineLeftMs();
+                if (total < MinSearchMs) total = MinSearchMs;
+                int allowedDelay;
+                int searchBudget = PlanBudget(s, total, out allowedDelay);
+                s.AllowedDelayMs = allowedDelay;
+                cmd = SetGoOption(cmd, "movetime", searchBudget);
+                int maxWait = Math.Max(MinSearchMs + 150, s.DeadlineLeftMs() + 150);
+                guardMs = Math.Min(searchBudget + 3000, maxWait);
+            }
+            else
+            {
+                s.AllowedDelayMs = s.PlannedDelayMs;
+                if (!go.Infinite && go.MoveTime <= 0 && clockGiven)
+                {
+                    // 时钟直通: 给行棋方时钟扣除计划延时(至少留 1ms), 让引擎用时规划为延时腾出空间;
+                    // 等待上限跟随硬时限, 防止引擎超时拖死棋软
+                    int side = b.Side;
+                    int remain = side == 0 ? go.WTime : go.BTime;
+                    if (remain < 0) remain = 0;
+                    int reduced = remain - s.PlannedDelayMs;
+                    if (reduced < 1) reduced = 1;
+                    cmd = SetGoOption(cmd, side == 0 ? "wtime" : "btime", reduced);
+                    guardMs = s.HasDeadline ? Math.Max(MinSearchMs, s.DeadlineLeftMs() + 150) : 1000;
+                }
+            }
             cmd = ApplyDepthLimit(cmd, go);
             long infoTicket = InfoForwardOn(e);
             bool ok;
             try
             {
-                e.Send("position fen " + board.ToFen());
+                e.Send("position fen " + b.ToFen());
                 e.Send(cmd);
-                ok = e.WaitBestMove(guardMs > 0 ? guardMs : 3600000);
+                ok = WaitEngineBestMove(e, s, guardMs > 0 ? guardMs : 3600000);
             }
             finally { InfoForwardOff(e, infoTicket); }
             string bm = e.LastBestMove;
             Move m;
-            if (ok && Move.TryParse(bm, out m) && Board.IsLegal(board, m)) Reply(m, "passthrough");
-            else FallbackReply("passthrough-timeout");
+            if (ok && Move.TryParse(bm, out m) && Board.IsLegal(b, m)) Reply(s, m, "passthrough");
+            else FallbackReply(s, "passthrough-timeout");
         }
 
-        static void HumanSearch(string goLine, GoParams go)
+        static void HumanSearch(SearchSession s)
         {
-            List<Move> legal = board.LegalMoves();
-            if (legal.Count == 0) { Reply(Move.Null, "nomoves"); return; }
+            Board b = s.Board;
+            GoParams go = s.Go;
+            List<Move> legal = b.LegalMoves();
+            if (legal.Count == 0) { Reply(s, Move.Null, "nomoves"); return; }
+            if (s.StopRequested || s.Cancelled) { FallbackReply(s, "stopped"); return; }
 
             EnsureEngine();
             if (!EngineUsable())
             {
-                FallbackReply("human-nogine");
+                FallbackReply(s, "human-nogine");
                 return;
             }
+            if (s.StopRequested || s.Cancelled) { FallbackReply(s, "stopped"); return; }
             UciEngine e = engine;
             int K = cfg.MultiPv;
             e.ResetSearch(K);
             if (lastMultiPv != K) { e.SetOption("MultiPV", K.ToString(CultureInfo.InvariantCulture)); lastMultiPv = K; }
 
-            int budget = TimeManager.Compute(go, board.Side, legal.Count, cfg.MoveOverhead, cfg.TimeJitter, decider.Rng);
+            int budget = TimeManager.Compute(go, b.Side, legal.Count, cfg.MoveOverhead, cfg.TimeJitter, decider.Rng);
+            // 时钟已耗尽(remain<=0)时 TimeManager 返回 0: 不能把 0 时钟原样传给引擎, 改为极速出招
+            if (budget <= 0 && !go.Infinite && (go.WTime >= 0 || go.BTime >= 0)) budget = MinSearchMs;
             string cmd;
             int waitMs;
             if (budget > 0)
             {
+                int allowedDelay;
+                budget = PlanBudget(s, budget, out allowedDelay);
+                s.AllowedDelayMs = allowedDelay;
                 cmd = "go movetime " + budget.ToString(CultureInfo.InvariantCulture);
                 waitMs = budget + 2500;
+                if (s.HasDeadline)
+                {
+                    int maxWait = Math.Max(MinSearchMs + 150, s.DeadlineLeftMs() + 150);
+                    if (waitMs > maxWait) waitMs = maxWait;
+                }
             }
             else
             {
-                cmd = goLine;
-                if (go.Depth > 0 || go.Nodes > 0) cmd = goLine + " movetime 30000";
+                cmd = s.GoLine;
+                if (go.Depth > 0 || go.Nodes > 0) cmd = s.GoLine + " movetime 30000";
                 waitMs = 3600000;
+                s.AllowedDelayMs = s.PlannedDelayMs;
             }
             cmd = ApplyDepthLimit(cmd, go);
             // 每次搜索前同步当前局面, 避免 position 早到/重启后丢失
@@ -1046,47 +1293,44 @@ namespace HumanProxy
             bool ok;
             try
             {
-                e.Send("position fen " + board.ToFen());
+                e.Send("position fen " + b.ToFen());
                 e.Send(cmd);
-                ok = e.WaitBestMove(waitMs);
-                if (!ok)
-                {
-                    e.StopSearch();
-                    e.WaitBestMove(1500);
-                }
+                ok = WaitEngineBestMove(e, s, waitMs);
             }
             finally { InfoForwardOff(e, infoTicket); }
 
             Snapshot snap = e.TakeSnapshot();
-            Decision d = decider.Decide(board, snap, history, legal);
+            Decision d = decider.Decide(b, snap, s.History, legal);
             if (d == null)
             {
                 Move fb;
-                if (Move.TryParse(e.LastBestMove, out fb) && Board.IsLegal(board, fb)) Reply(fb, "engine-fallback");
-                else Reply(legal[0], "legal-fallback");
+                if (Move.TryParse(e.LastBestMove, out fb) && Board.IsLegal(b, fb)) Reply(s, fb, "engine-fallback");
+                else Reply(s, legal[0], "legal-fallback");
                 return;
             }
-            LogDecision(d, snap);
-            Reply(d.Move, d.Mode + (d.Tail ? "+tail" : "") + (string.IsNullOrEmpty(d.Guard) ? "" : "/" + d.Guard));
+            LogDecision(s, d, snap);
+            Reply(s, d.Move, d.Mode + (d.Tail ? "+tail" : "") + (string.IsNullOrEmpty(d.Guard) ? "" : "/" + d.Guard));
         }
 
-        static void FallbackReply(string mode)
+        static void FallbackReply(SearchSession s, string mode)
         {
-            List<Move> legal = board.LegalMoves();
-            if (legal.Count == 0) { Reply(Move.Null, mode + "-nomoves"); return; }
-            Decision d = decider.Decide(board, null, history, legal);
-            if (d == null) { Reply(legal[0], mode + "-first"); return; }
-            LogDecision(d, null);
-            Reply(d.Move, mode + "-" + d.Mode);
+            if (s == null) return;
+            List<Move> legal = s.Board.LegalMoves();
+            if (legal.Count == 0) { Reply(s, Move.Null, mode + "-nomoves"); return; }
+            Decision d = decider != null ? decider.Decide(s.Board, null, s.History, legal) : null;
+            if (d == null) { Reply(s, legal[0], mode + "-first"); return; }
+            LogDecision(s, d, null);
+            Reply(s, d.Move, mode + "-" + d.Mode);
         }
 
-        static void LogDecision(Decision d, Snapshot snap)
+        static void LogDecision(SearchSession s, Decision d, Snapshot snap)
         {
             if (cfg == null || !cfg.DecisionTrace) return;
+            Board b = s.Board;
             StringBuilder sb = new StringBuilder();
-            sb.Append("{\"ply\":").Append(history.Count);
-            sb.Append(",\"side\":").Append(board.Side == 0 ? "\"w\"" : "\"b\"");
-            sb.Append(",\"fen\":\"").Append(board.ToFen()).Append("\"");
+            sb.Append("{\"ply\":").Append(s.History.Count);
+            sb.Append(",\"side\":").Append(b.Side == 0 ? "\"w\"" : "\"b\"");
+            sb.Append(",\"fen\":\"").Append(b.ToFen()).Append("\"");
             sb.Append(",\"depth\":").Append(snap != null ? snap.Depth : 0);
             sb.Append(",\"entropy\":").Append(d.EntropyBits.ToString("F3", CultureInfo.InvariantCulture));
             sb.Append(",\"picked\":\"").Append(d.Move.ToString()).Append("\"");
@@ -1120,8 +1364,7 @@ namespace HumanProxy
             {
                 if (searchThread != null && searchThread.IsAlive)
                 {
-                    UciEngine e = engine;
-                    if (EngineUsable()) e.StopSearch();
+                    RequestStop(currentSession, true);
                     searchThread.Join(1200);
                 }
             }

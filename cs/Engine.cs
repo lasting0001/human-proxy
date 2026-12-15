@@ -341,6 +341,23 @@ namespace HumanProxy
         public void NewGame() { Send("ucinewgame"); }
 
         public bool WaitBestMove(int timeoutMs) { return bestMoveEvt.Wait(timeoutMs); }
+
+        /// 等待 bestmove, 同时监听取消事件(收到 stop 时立即返回 false, 由调用方决定是否给引擎短暂收尾时间)
+        public bool WaitBestMove(int timeoutMs, WaitHandle cancel)
+        {
+            if (cancel == null) return bestMoveEvt.Wait(timeoutMs);
+            if (timeoutMs < 0) timeoutMs = 0;
+            try
+            {
+                int idx = WaitHandle.WaitAny(new WaitHandle[] { bestMoveEvt.WaitHandle, cancel }, timeoutMs);
+                return idx == 0;
+            }
+            catch
+            {
+                return bestMoveEvt.Wait(timeoutMs);
+            }
+        }
+
         public bool Searching { get { return searching; } }
 
         public void StopSearch() { Send("stop"); }
