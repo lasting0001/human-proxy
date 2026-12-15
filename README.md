@@ -52,7 +52,7 @@
 ## 目录结构
 
 ```
-human-proxy.exe          交付物（单文件，1.32 MB，零外部依赖）
+human-proxy.exe          交付物（单文件，1.33 MB，零外部依赖）
 human-proxy.ini          可选配置（示例见 human-proxy.ini.example）
 README.md                本文件
 使用说明.md              面向使用者的完整手册（含排错）
@@ -89,6 +89,19 @@ python tools\analyze_trace.py dist\trace.log       :: 拟人度指标（ACPL/熵
 ```
 
 perft(1..3) = 44 / 1920 / 79666，走法生成与 Python 参考实现逐项一致。
+
+## 棋软兼容性加固（v0.1.1）
+
+针对「揭棋连线界面 V3.6.5（Qt）」报“引擎未在预期时间内响应”的根因修复与加固：
+
+- **stdin 改为原始管道轮询读取**：不再使用 .NET `Console.In.ReadLine` / `Stream.Read` 阻塞读（实测在该 Qt 棋软启动下，首条 `uci` 之后阻塞读收不到棋软后续写入）；改为 `DuplicateHandle` 复制非继承 stdin 句柄 + `PeekNamedPipe` 轮询 + `ReadFile`。
+- **输出行尾默认 `\r\n`**（兼容 Delphi/VC 手写管道与 Qt 棋软）；`HUMAN_PROXY_EOL=lf`（或旧名 `HULAI_EOL=lf`）可强制切回 LF；握手后 2s 无任何命令会用另一种行尾重发一次 `uci` 响应。
+- **握手路径零磁盘 I/O**：日志改为后台队列异步落盘；棋谱/先验加载与内置引擎启动放到后台初始化线程，协议循环立即就绪。
+- **`isready` 最多等初始化 0.8s**（棋软超时为 3s），超时也先回 `readyok`；`uci` 最多等 1.5s 取内置引擎选项，超时先回不带引擎选项的 `uciok`；`ucinewgame` 早到记账、引擎就绪后补发；`go` 对上一轮搜索只做 500ms 限时 join。
+- **句柄隔离**：启动内置引擎前清掉 stdin/stdout/stderr 的 `HANDLE_FLAG_INHERIT`，避免引擎继承棋软协议管道。
+- **stdin 字节容错**：自动识别并剥离 UTF-8 BOM / UTF-16LE·BE BOM；UTF-8 解码失败回退系统 ANSI（GBK）；支持无换行结尾的命令；日志记录首批 stdin 原始字节 hex（`75 63 69 0a`=`uci\n`）。
+- **stderr 默认静默**：`HUMAN_PROXY_VERBOSE=1` 时把协议收发同时写 stderr 与日志；stdout 无效时自动改走 stderr。
+- **不转发坏 FEN**：收到的 FEN 本地解析失败时不原样转发给内置引擎（避免 Pikafish 因非法 FEN 退出），改用代理当前合法 FEN。
 
 ## 已知限制
 

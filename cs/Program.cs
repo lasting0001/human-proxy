@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -12,7 +13,7 @@ namespace HumanProxy
     public static class Program
     {
         public const string AppName = "human-proxy";
-        public const string Version = "0.1.0";
+        public const string Version = "0.1.1";
 
         static ProxyConfig cfg;
         static OpeningBook book;
@@ -24,21 +25,55 @@ namespace HumanProxy
         static readonly object replyLock = new object();
         static Thread searchThread;
         static volatile bool quitting;
-        static bool engineAvailable;
+        static volatile bool engineAvailable;
         static int lastMultiPv = -1;
-        static string logPath = "";
+        static volatile string logPath = "";
         static string exeDirRoot = "";
+
+        // ---- 原始标准流(避免 Console 流的阻塞读/句柄所有权问题) ----
+        static IntPtr hIn = IntPtr.Zero;
+        static IntPtr hOut = IntPtr.Zero;
+        static IntPtr hErr = IntPtr.Zero;
+        static bool stdinIsPipe;
+        static bool verbose;
+        static string protoEol = "\r\n";
+        static bool firstChunkLogged;
+        static bool bomChecked;
+        static bool utf16le, utf16be;
+        static readonly StringBuilder utf16Line = new StringBuilder();
+        static readonly List<byte> pending8 = new List<byte>();
+        static readonly List<byte> pending16 = new List<byte>();
+
+        // ---- 握手状态 ----
+        static volatile bool uciReplied;
+        static long uciReplyTick;
+        static volatile bool uciResendDone;
+        static volatile bool postUciCommand;
+
+        // ---- 异步初始化/引擎生命周期 ----
+        static readonly ManualResetEventSlim initDone = new ManualResetEventSlim(false);
+        static readonly object engineLock = new object();
+        static readonly object optLock = new object();
+        static readonly List<string> optionHistory = new List<string>();
+        static int engineRestarts = 0;
+        static volatile bool restartBusy;
+        static volatile bool pendingRestart;
+        static volatile bool pendingNewGame;
+
+        // ---- 异步日志(协议线程零磁盘 I/O) ----
         static readonly object logLock = new object();
+        static readonly object logFileLock = new object();
+        static readonly Queue<string> logQueue = new Queue<string>();
+        static Thread logThread;
+        static bool logStop;
 
         static int Main(string[] args)
         {
-            try { Console.OutputEncoding = new UTF8Encoding(false); }
-            catch { }
-
             string exeDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
             if (string.IsNullOrEmpty(exeDir)) exeDir = Environment.CurrentDirectory;
             exeDirRoot = exeDir;
 
+            // 命令行诊断模式(这些模式使用控制台输出, 不进入 UCI 协议)
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i].ToLowerInvariant();
@@ -53,8 +88,17 @@ namespace HumanProxy
                 }
             }
 
+            InitStdio();
+
             cfg = ProxyConfig.Load(Path.Combine(exeDir, "human-proxy.ini"));
-            // 相对路径按 exe 目录解析; 配置失效则回退到自动查找(否则会静默退化成无引擎模式)
+            if (!string.IsNullOrEmpty(cfg.LogFile))
+            {
+                logPath = cfg.LogFile;
+                if (!Path.IsPathRooted(logPath)) logPath = Path.Combine(exeDir, logPath);
+            }
+            StartLogger();
+
+            // 相对路径按 exe 目录解析; 配置失效则回退到自动查找
             if (!string.IsNullOrEmpty(cfg.EnginePath) && !Path.IsPathRooted(cfg.EnginePath))
                 cfg.EnginePath = Path.Combine(exeDir, cfg.EnginePath);
             if (string.IsNullOrEmpty(cfg.EnginePath) || !File.Exists(cfg.EnginePath))
@@ -66,30 +110,157 @@ namespace HumanProxy
                     cfg.EnginePath = auto;
                 }
             }
-            if (!string.IsNullOrEmpty(cfg.LogFile))
-            {
-                logPath = cfg.LogFile;
-                if (!Path.IsPathRooted(logPath)) logPath = Path.Combine(exeDir, logPath);
-            }
+            Log("start: " + AppName + " " + Version + " eol=" + (protoEol == "\r\n" ? "crlf" : "lf")
+                + " verbose=" + (verbose ? "1" : "0") + " pipe=" + (stdinIsPipe ? "1" : "0"));
 
-            book = LoadBook(exeDir);
-            prior = LoadPrior(exeDir);
-            Random rng = cfg.RandomSeed != 0 ? new Random(cfg.RandomSeed) : new Random(Environment.TickCount);
-            decider = new Decider(cfg, book, prior, rng);
-
-            engine = new UciEngine();
-            engine.Log = delegate(string s) { Log("engine: " + s); };
-            engineAvailable = StartEngine();
-
-            Log(string.Format("startup: book={0} prior={1} engine={2} path={3}",
-                book != null ? "ok(" + book.Count + ")" : "none",
-                prior.Loaded ? "ok" : "fallback",
-                engineAvailable ? "ok" : "none", cfg.EnginePath));
+            // 加载棋谱/先验、拉起内置引擎放到后台线程: 协议循环立即就绪
+            Thread initThread = new Thread(InitWorker);
+            initThread.IsBackground = true;
+            initThread.Name = "proxy-init";
+            initThread.Start();
 
             UciLoop();
+            quitting = true;
             Shutdown();
+            StopLogger();
             return 0;
         }
+
+        // ================= 标准流 =================
+
+        static bool IsTruthy(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            s = s.Trim().ToLowerInvariant();
+            return s == "1" || s == "true" || s == "on" || s == "yes";
+        }
+
+        static void InitStdio()
+        {
+            verbose = IsTruthy(Environment.GetEnvironmentVariable("HUMAN_PROXY_VERBOSE"))
+                   || IsTruthy(Environment.GetEnvironmentVariable("HULAI_VERBOSE"));
+            string e = Environment.GetEnvironmentVariable("HUMAN_PROXY_EOL");
+            if (string.IsNullOrEmpty(e)) e = Environment.GetEnvironmentVariable("HULAI_EOL");
+            e = (e ?? "").Trim().ToLowerInvariant();
+            protoEol = (e == "lf" || e == "lf-only" || e == "unix") ? "\n" : "\r\n";
+
+            IntPtr hi = Native.GetStdHandle(Native.STD_INPUT_HANDLE);
+            IntPtr ho = Native.GetStdHandle(Native.STD_OUTPUT_HANDLE);
+            IntPtr he = Native.GetStdHandle(Native.STD_ERROR_HANDLE);
+
+            // 不把棋软的协议管道句柄继承给内置引擎
+            Native.SetHandleInformation(hi, Native.HANDLE_FLAG_INHERIT, 0);
+            Native.SetHandleInformation(ho, Native.HANDLE_FLAG_INHERIT, 0);
+            Native.SetHandleInformation(he, Native.HANDLE_FLAG_INHERIT, 0);
+
+            IntPtr cur = Native.GetCurrentProcess();
+            IntPtr dup;
+            // stdin 自己复制一份非继承句柄并轮询读取(见 UciLoop)
+            hIn = Native.DuplicateHandle(cur, hi, cur, out dup, 0, false, Native.DUPLICATE_SAME_ACCESS) ? dup : hi;
+            stdinIsPipe = Native.GetFileType(hIn) == Native.FILE_TYPE_PIPE;
+
+            IntPtr outH = ho;
+            if (Native.GetFileType(ho) == 0) outH = he; // stdout 无效时自动走 stderr
+            hOut = Native.DuplicateHandle(cur, outH, cur, out dup, 0, false, Native.DUPLICATE_SAME_ACCESS) ? dup : outH;
+            hErr = Native.DuplicateHandle(cur, he, cur, out dup, 0, false, Native.DUPLICATE_SAME_ACCESS) ? dup : he;
+        }
+
+        static bool WriteAll(IntPtr h, byte[] data)
+        {
+            if (h == IntPtr.Zero || data == null || data.Length == 0) return true;
+            int off = 0;
+            while (off < data.Length)
+            {
+                int len = Math.Min(data.Length - off, 32768);
+                byte[] slice;
+                if (off == 0 && len == data.Length) slice = data;
+                else { slice = new byte[len]; Buffer.BlockCopy(data, off, slice, 0, len); }
+                uint w;
+                if (!Native.WriteFile(h, slice, (uint)slice.Length, out w, IntPtr.Zero) || w == 0) return false;
+                off += (int)w;
+            }
+            return true;
+        }
+
+        static string HexOf(byte[] b, int n)
+        {
+            int lim = Math.Min(n, 64);
+            StringBuilder sb = new StringBuilder(lim * 3);
+            for (int i = 0; i < lim; i++) { if (i > 0) sb.Append(' '); sb.Append(b[i].ToString("x2")); }
+            if (n > lim) sb.Append(" ...");
+            return sb.ToString();
+        }
+
+        // ================= 日志 =================
+
+        static void StartLogger()
+        {
+            if (logThread != null) return;
+            logThread = new Thread(LogLoop);
+            logThread.IsBackground = true;
+            logThread.Name = "proxy-log";
+            logThread.Start();
+        }
+
+        internal static void Log(string msg)
+        {
+            if (string.IsNullOrEmpty(logPath)) return;
+            lock (logLock)
+            {
+                logQueue.Enqueue(DateTime.Now.ToString("HH:mm:ss.fff") + " " + msg);
+                Monitor.Pulse(logLock);
+            }
+        }
+
+        static void LogLoop()
+        {
+            while (true)
+            {
+                string[] batch = null;
+                lock (logLock)
+                {
+                    while (logQueue.Count == 0 && !logStop) Monitor.Wait(logLock, 200);
+                    if (logQueue.Count > 0) { batch = logQueue.ToArray(); logQueue.Clear(); }
+                    else if (logStop) break;
+                }
+                if (batch == null) continue;
+                string p = logPath;
+                if (string.IsNullOrEmpty(p)) continue;
+                try
+                {
+                    lock (logFileLock)
+                    {
+                        File.AppendAllText(p, string.Join(Environment.NewLine, batch) + Environment.NewLine, Encoding.UTF8);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        static void FlushLog(int maxMs)
+        {
+            int t0 = Environment.TickCount;
+            while (Environment.TickCount - t0 < maxMs)
+            {
+                lock (logLock) { if (logQueue.Count == 0) break; }
+                Thread.Sleep(5);
+            }
+            Thread.Sleep(15);
+        }
+
+        static void StopLogger()
+        {
+            FlushLog(300);
+            lock (logLock) { logStop = true; Monitor.PulseAll(logLock); }
+            try { if (logThread != null) logThread.Join(400); } catch { }
+        }
+
+        internal static void Trace(string msg)
+        {
+            if (cfg != null && cfg.DecisionTrace) Log("decision " + msg);
+        }
+
+        // ================= 资源/引擎查找 =================
 
         static string FindEngine(string exeDir)
         {
@@ -121,54 +292,25 @@ namespace HumanProxy
             return "";
         }
 
-        static int engineRestarts = 0;
-
-        /// 引擎存活保障: 崩溃后自动重启(NFR N5), 最多 3 次
-        static bool EnsureEngine()
+        static string ResolveEnginePath(string raw)
         {
-            if (engine != null && engine.Alive) return true;
-            if (engineRestarts >= 3) return false;
-            engineRestarts++;
-            try
+            string v = (raw ?? "").Trim().Trim('"');
+            if (v.Length == 0 || v == "<auto>")
             {
-                if (engine != null) engine.Shutdown();
-                engine = new UciEngine();
-                engine.Log = delegate(string s) { Log("engine: " + s); };
-                engineAvailable = StartEngine();
-                lastMultiPv = -1;
-                Log("engine restart #" + engineRestarts + " -> " + engineAvailable);
-                return engineAvailable;
+                string auto = FindEngine(exeDirRoot);
+                return auto;
             }
-            catch (Exception ex)
-            {
-                Log("engine restart failed: " + ex.Message);
-                return false;
-            }
+            if (!Path.IsPathRooted(v)) v = Path.Combine(exeDirRoot, v);
+            return v;
         }
 
-        static bool EngineUsable()
+        static string NormPathKey(string p)
         {
-            return engine != null && engine.Alive;
+            if (string.IsNullOrEmpty(p)) return "";
+            try { p = Path.GetFullPath(p); } catch { }
+            return p.Replace('/', '\\').TrimEnd('\\').ToLowerInvariant();
         }
 
-        static bool StartEngine()
-        {
-            if (string.IsNullOrEmpty(cfg.EnginePath) || !File.Exists(cfg.EnginePath))
-            {
-                Log("engine not found: " + cfg.EnginePath);
-                return false;
-            }
-            bool ok = engine.Start(cfg.EnginePath, cfg.StartTimeoutMs);
-            if (ok)
-            {
-                // 代理不支持 pondering, 强制关闭, 避免引擎等待 ponderhit 挂死
-                engine.SetOption("Ponder", "false");
-                engine.IsReady(5000);
-            }
-            return ok;
-        }
-
-        // ---------- 资源 ----------
         static byte[] ReadEmbedded(string fileName)
         {
             Assembly asm = Assembly.GetExecutingAssembly();
@@ -222,95 +364,393 @@ namespace HumanProxy
             return PriorModel.Load(text);
         }
 
-        // ---------- 日志 ----------
-        internal static void Log(string msg)
+        // ================= 初始化 / 引擎生命周期 =================
+
+        static void InitWorker()
         {
-            if (string.IsNullOrEmpty(logPath)) return;
             try
             {
-                lock (logLock)
+                book = LoadBook(exeDirRoot);
+                prior = LoadPrior(exeDirRoot);
+                Random rng = cfg.RandomSeed != 0 ? new Random(cfg.RandomSeed) : new Random(Environment.TickCount);
+                decider = new Decider(cfg, book, prior, rng);
+                lock (engineLock)
                 {
-                    File.AppendAllText(logPath, DateTime.Now.ToString("HH:mm:ss.fff") + " " + msg + Environment.NewLine, Encoding.UTF8);
+                    if (engine == null)
+                    {
+                        engine = new UciEngine();
+                        engine.Log = delegate(string s) { Log("engine: " + s); };
+                        engineAvailable = StartEngineCoreLocked();
+                        lastMultiPv = -1;
+                        if (engineAvailable) ReplayOptionsLocked();
+                    }
+                }
+                Log(string.Format("startup: book={0} prior={1} engine={2} path={3}",
+                    book != null ? "ok(" + book.Count + ")" : "none",
+                    prior.Loaded ? "ok" : "fallback",
+                    engineAvailable ? "ok" : "none", cfg.EnginePath));
+            }
+            catch (Exception ex)
+            {
+                Log("init failed: " + ex);
+            }
+            finally
+            {
+                initDone.Set();
+            }
+        }
+
+        /// 调用方需持有 engineLock
+        static bool StartEngineCoreLocked()
+        {
+            if (engine == null) return false;
+            string path = cfg.EnginePath;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                Log("engine not found: " + path);
+                return false;
+            }
+            bool ok = engine.Start(path, cfg.StartTimeoutMs);
+            if (ok)
+            {
+                // 代理不支持 pondering, 强制关闭, 避免引擎等待 ponderhit 挂死
+                engine.SetOption("Ponder", "false");
+                int wait = Math.Min(800, cfg.StartTimeoutMs);
+                if (!engine.IsReady(wait)) Log("engine initial isready wait " + wait + "ms timeout (continue)");
+            }
+            else Log("engine start failed: " + path);
+            return ok;
+        }
+
+        /// 调用方需持有 engineLock
+        static void ReplayOptionsLocked()
+        {
+            if (engine == null || !engine.Alive) return;
+            string[] lines;
+            lock (optLock) { lines = optionHistory.ToArray(); }
+            for (int i = 0; i < lines.Length; i++) engine.Send(lines[i]);
+            if (pendingNewGame) { engine.NewGame(); pendingNewGame = false; }
+        }
+
+        static void RestartEngineAsync(string reason)
+        {
+            Log("engine restart scheduled: " + reason);
+            if (restartBusy) { pendingRestart = true; return; }
+            restartBusy = true;
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    do
+                    {
+                        pendingRestart = false;
+                        lock (engineLock)
+                        {
+                            try { if (engine != null) engine.Shutdown(); } catch { }
+                            engine = new UciEngine();
+                            engine.Log = delegate(string s) { Log("engine: " + s); };
+                            engineAvailable = StartEngineCoreLocked();
+                            lastMultiPv = -1;
+                            if (engineAvailable) ReplayOptionsLocked();
+                            Log("engine restart -> " + engineAvailable + " path=" + cfg.EnginePath);
+                        }
+                    } while (pendingRestart);
+                }
+                finally { restartBusy = false; }
+            });
+            t.IsBackground = true;
+            t.Name = "proxy-engine-restart";
+            t.Start();
+        }
+
+        static bool EngineUsable()
+        {
+            UciEngine e = engine;
+            return engineAvailable && e != null && e.Alive;
+        }
+
+        /// 引擎存活保障: 崩溃后自动重启(最多 3 次)
+        static bool EnsureEngine()
+        {
+            if (EngineUsable()) return true;
+            initDone.Wait();
+            lock (engineLock)
+            {
+                if (engine != null && engine.Alive) { engineAvailable = true; return true; }
+                if (engineRestarts >= 3) { engineAvailable = false; return false; }
+                engineRestarts++;
+                try
+                {
+                    if (engine != null) { try { engine.Shutdown(); } catch { } }
+                    engine = new UciEngine();
+                    engine.Log = delegate(string s) { Log("engine: " + s); };
+                    engineAvailable = StartEngineCoreLocked();
+                    lastMultiPv = -1;
+                    if (engineAvailable) ReplayOptionsLocked();
+                    Log("engine restart #" + engineRestarts + " -> " + engineAvailable);
+                    return engineAvailable;
+                }
+                catch (Exception ex)
+                {
+                    Log("engine restart failed: " + ex.Message);
+                    engineAvailable = false;
+                    return false;
                 }
             }
-            catch { }
         }
 
-        internal static void Trace(string msg)
-        {
-            if (cfg != null && cfg.DecisionTrace) Log("decision " + msg);
-        }
+        // ================= UCI 输出 =================
 
-        // ---------- UCI ----------
         static void Write(string line)
         {
             lock (replyLock)
             {
-                Console.Out.Write(line);
-                Console.Out.Write('\n');
-                Console.Out.Flush();
+                string norm = line.Replace("\r", "").Replace("\n", protoEol);
+                byte[] b = Encoding.UTF8.GetBytes(norm + protoEol);
+                if (!WriteAll(hOut, b)) Log("stdout write failed");
+                if (verbose)
+                {
+                    WriteAll(hErr, b);
+                    Log("<< " + line.Replace("\r", "").Replace("\n", " | "));
+                }
+            }
+        }
+
+        static void AppendOptionLines(StringBuilder sb, string lines, string eol)
+        {
+            if (string.IsNullOrEmpty(lines)) return;
+            string[] parts = lines.Replace("\r", "").Split('\n');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (parts[i].Length == 0) continue;
+                sb.Append(parts[i]).Append(eol);
+            }
+        }
+
+        static void WriteUciResponse(string eol)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("id name ").Append(AppName).Append(' ').Append(Version).Append(eol);
+            sb.Append("id author human-proxy project").Append(eol);
+            AppendOptionLines(sb, cfg.OwnOptionLines(), eol);
+            UciEngine e = engine;
+            if (engineAvailable && e != null && e.Alive)
+            {
+                string[] parts = e.GetOptionLines();
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (parts[i].IndexOf("name MultiPV") > 0) continue; // 由代理接管
+                    sb.Append(parts[i]).Append(eol);
+                }
+            }
+            sb.Append("uciok").Append(eol);
+            lock (replyLock)
+            {
+                byte[] b = Encoding.UTF8.GetBytes(sb.ToString());
+                if (!WriteAll(hOut, b)) Log("stdout write failed (uci)");
+                if (verbose) { WriteAll(hErr, b); Log("<< uciok (eol=" + eol.Replace("\r", "\\r").Replace("\n", "\\n") + ")"); }
+            }
+        }
+
+        // ================= UCI 输入 =================
+
+        static string DecodeLine(byte[] data, int len)
+        {
+            if (len <= 0) return "";
+            string s;
+            try { s = new UTF8Encoding(false, true).GetString(data, 0, len); }
+            catch
+            {
+                try { s = Encoding.Default.GetString(data, 0, len); }
+                catch { s = Encoding.UTF8.GetString(data, 0, len); }
+            }
+            if (s.IndexOf('\0') >= 0) s = s.Replace("\0", "");
+            return s;
+        }
+
+        static void HandleLine(string line)
+        {
+            line = line.Trim().TrimStart('\uFEFF').Trim();
+            if (line.Length == 0) return;
+            string[] tok = line.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tok.Length == 0) return;
+            string cmd = tok[0];
+
+            if (uciReplied) { if (cmd == "uci") postUciCommand = false; else postUciCommand = true; }
+            if (verbose) Log(">> " + line);
+
+            try
+            {
+                switch (cmd)
+                {
+                    case "uci": OnUci(); break;
+                    case "isready": OnIsReady(); break;
+                    case "setoption": OnSetOption(line); break;
+                    case "ucinewgame": OnNewGame(); break;
+                    case "position": OnPosition(line, tok); break;
+                    case "go": OnGo(line, tok); break;
+                    case "stop": OnStop(); break;
+                    case "ponderhit": OnStop(); break;
+                    case "quit": quitting = true; break;
+                    case "debug": break;
+                    case "register": break;
+                    default: Log("ignore unknown command: " + cmd); break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("command error (" + cmd + "): " + ex.Message);
+                if (cmd == "isready") Write("readyok");
+            }
+        }
+
+        static void FeedBytes(byte[] buf, int n)
+        {
+            int off = 0;
+            if (!bomChecked)
+            {
+                if (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) { off = 3; bomChecked = true; }
+                else if (n >= 2 && buf[0] == 0xFF && buf[1] == 0xFE) { utf16le = true; off = 2; bomChecked = true; }
+                else if (n >= 2 && buf[0] == 0xFE && buf[1] == 0xFF) { utf16be = true; off = 2; bomChecked = true; }
+                else if (n >= 4 && buf[0] != 0 && buf[1] == 0 && buf[2] != 0 && buf[3] == 0) { utf16le = true; bomChecked = true; }
+                else if (n >= 4 && buf[0] == 0 && buf[1] != 0 && buf[2] == 0 && buf[3] != 0) { utf16be = true; bomChecked = true; }
+                else if (n >= 2) bomChecked = true;
+            }
+            if (utf16le || utf16be)
+            {
+                for (int i = off; i < n; i++) pending16.Add(buf[i]);
+                while (pending16.Count >= 2)
+                {
+                    int u = utf16le ? (pending16[0] | (pending16[1] << 8)) : ((pending16[0] << 8) | pending16[1]);
+                    pending16.RemoveRange(0, 2);
+                    if (u == '\n' || u == '\r')
+                    {
+                        if (utf16Line.Length > 0) { string ln = utf16Line.ToString(); utf16Line.Length = 0; HandleLine(ln); }
+                    }
+                    else if (u != 0xFEFF) utf16Line.Append((char)u);
+                }
+                return;
+            }
+            for (int i = off; i < n; i++)
+            {
+                byte b = buf[i];
+                if (b == 0x0A || b == 0x0D)
+                {
+                    if (pending8.Count > 0)
+                    {
+                        byte[] lineBytes = pending8.ToArray();
+                        pending8.Clear();
+                        HandleLine(DecodeLine(lineBytes, lineBytes.Length));
+                    }
+                }
+                else pending8.Add(b);
+            }
+        }
+
+        static void FlushPendingInput()
+        {
+            if (pending8.Count > 0)
+            {
+                byte[] lineBytes = pending8.ToArray();
+                pending8.Clear();
+                HandleLine(DecodeLine(lineBytes, lineBytes.Length));
+            }
+            if (utf16Line.Length > 0)
+            {
+                string ln = utf16Line.ToString();
+                utf16Line.Length = 0;
+                HandleLine(ln);
             }
         }
 
         static void UciLoop()
         {
-            string line;
-            while (!quitting && (line = Console.In.ReadLine()) != null)
+            if (!stdinIsPipe)
             {
-                line = line.Trim();
-                if (line.Length == 0) continue;
-                string[] tok = line.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                string cmd = tok[0];
-                try
-                {
-                    switch (cmd)
-                    {
-                        case "uci": OnUci(); break;
-                        case "isready": OnIsReady(); break;
-                        case "setoption": OnSetOption(line); break;
-                        case "ucinewgame":
-                            history.Clear(); board = Board.Start();
-                            if (engineAvailable) engine.NewGame();
-                            break;
-                        case "position": OnPosition(line, tok); break;
-                        case "go": OnGo(line, tok); break;
-                        case "stop": OnStop(); break;
-                        case "ponderhit": OnStop(); break;
-                        case "quit": quitting = true; return;
-                        case "debug": break;
-                        case "register": break;
-                        default: Log("ignore unknown command: " + cmd); break;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Log("command error (" + cmd + "): " + ex.Message);
-                    if (cmd == "isready") Write("readyok");
-                }
+                // 交互式控制台兜底(棋软走的是管道分支)
+                string ln;
+                while (!quitting && (ln = Console.In.ReadLine()) != null) HandleLine(ln);
+                return;
             }
+
+            byte[] rbuf = new byte[4096];
+            long lastInputTick = Environment.TickCount;
+            bool hadInput = false;
+            while (!quitting)
+            {
+                uint avail = 0;
+                bool ok = Native.PeekNamedPipe(hIn, IntPtr.Zero, 0, IntPtr.Zero, out avail, IntPtr.Zero);
+                if (!ok)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    Log("stdin peek failed err=" + err);
+                    break;
+                }
+                if (avail > 0)
+                {
+                    int want = (int)Math.Min(avail, (uint)rbuf.Length);
+                    uint got = 0;
+                    if (!Native.ReadFile(hIn, rbuf, (uint)want, out got, IntPtr.Zero) || got == 0)
+                    {
+                        Log("stdin closed");
+                        break;
+                    }
+                    if (!firstChunkLogged)
+                    {
+                        firstChunkLogged = true;
+                        Log("stdin first bytes hex=" + HexOf(rbuf, (int)got) + " len=" + got);
+                    }
+                    lastInputTick = Environment.TickCount;
+                    hadInput = true;
+                    FeedBytes(rbuf, (int)got);
+                    continue;
+                }
+
+                // 没有新字节: 处理无换行结尾的残留命令
+                if (hadInput && Environment.TickCount - lastInputTick >= 40 && (pending8.Count > 0 || utf16Line.Length > 0))
+                    FlushPendingInput();
+
+                // 握手 2s 未收到任何后续命令: 用另一种行尾重发一次 uci 响应
+                if (uciReplied && !uciResendDone && !postUciCommand && Environment.TickCount - uciReplyTick >= 2000)
+                {
+                    uciResendDone = true;
+                    string alt = protoEol == "\r\n" ? "\n" : "\r\n";
+                    Log("handshake: no command 2000ms after uciok, resend with " + (alt == "\r\n" ? "crlf" : "lf"));
+                    WriteUciResponse(alt);
+                }
+                Thread.Sleep(5);
+            }
+            FlushPendingInput();
         }
 
         static void OnUci()
         {
-            Write("id name " + AppName + " " + Version);
-            Write("id author human-proxy project");
-            Write(cfg.OwnOptionLines().TrimEnd('\n'));
-            if (engineAvailable)
-            {
-                string[] parts = engine.OptionLines.ToArray();
-                for (int i = 0; i < parts.Length; i++)
-                {
-                    if (parts[i].IndexOf("name MultiPV") > 0) continue; // 由代理接管
-                    Write(parts[i]);
-                }
-            }
-            Write("uciok");
+            bool ready = initDone.IsSet || initDone.Wait(1500);
+            if (!ready) Log("uci: init not finished within 1500ms, reply early");
+            WriteUciResponse(protoEol);
+            uciReplied = true;
+            uciResendDone = false;
+            postUciCommand = false;
+            uciReplyTick = Environment.TickCount;
         }
 
         static void OnIsReady()
         {
-            if (engineAvailable && !engine.IsReady(5000)) Log("engine isready timeout");
+            // 初始化最多等 0.8s(远小于棋软 3s 超时); 引擎后端起没起都先回 readyok
+            if (!initDone.IsSet)
+            {
+                if (!initDone.Wait(800)) Log("isready: init still running after 800ms, reply readyok anyway");
+            }
             Write("readyok");
+        }
+
+        static void OnNewGame()
+        {
+            history.Clear();
+            board = Board.Start();
+            UciEngine e = engine;
+            if (EngineUsable()) e.NewGame();
+            else { pendingNewGame = true; Log("ucinewgame queued (engine not ready)"); }
         }
 
         static void OnSetOption(string line)
@@ -318,16 +758,25 @@ namespace HumanProxy
             int nameIdx = line.IndexOf("name ", StringComparison.OrdinalIgnoreCase);
             if (nameIdx < 0) return;
             string rest = line.Substring(nameIdx + 5);
-            int valIdx = rest.IndexOf(" value ", StringComparison.OrdinalIgnoreCase);
+            int valIdx = -1;
+            for (int i = 0; i + 6 <= rest.Length; i++)
+            {
+                if (string.Compare(rest, i, " value", 0, 6, true) == 0 && (i + 6 == rest.Length || rest[i + 6] == ' '))
+                { valIdx = i; break; }
+            }
             string name, value;
-            if (valIdx >= 0) { name = rest.Substring(0, valIdx).Trim(); value = rest.Substring(valIdx + 7).Trim(); }
+            if (valIdx >= 0)
+            {
+                name = rest.Substring(0, valIdx).Trim();
+                value = (valIdx + 6 >= rest.Length) ? "" : rest.Substring(valIdx + 7).Trim();
+            }
             else { name = rest.Trim(); value = null; }
 
             bool isOwn = false;
             for (int i = 0; i < ProxyConfig.OwnOptionNames.Length; i++) if (ProxyConfig.OwnOptionNames[i] == name) { isOwn = true; break; }
             if (isOwn)
             {
-                string oldPath = cfg.EnginePath;
+                string oldPathKey = NormPathKey(cfg.EnginePath);
                 string err;
                 if (cfg.TrySetOwn(name, value, out err))
                 {
@@ -336,10 +785,12 @@ namespace HumanProxy
                         logPath = cfg.LogFile;
                         if (logPath.Length > 0 && !Path.IsPathRooted(logPath)) logPath = Path.Combine(exeDirRoot, logPath);
                     }
-                    if (name == "HumanEnginePath" && cfg.EnginePath != oldPath)
+                    if (name == "HumanEnginePath")
                     {
-                        engine.Shutdown();
-                        engineAvailable = StartEngine();
+                        string resolved = ResolveEnginePath(cfg.EnginePath);
+                        cfg.EnginePath = resolved;
+                        if (NormPathKey(resolved) != oldPathKey)
+                            RestartEngineAsync("HumanEnginePath -> " + resolved);
                     }
                     Log("setoption own: " + name + "=" + value);
                     if (cfg.PersistOptions && name != "HumanLogFile" && name != "HumanEnginePath") cfg.SaveOwn(cfg.IniPath);
@@ -347,12 +798,18 @@ namespace HumanProxy
                 else Log("setoption own failed: " + name + " " + err);
                 return;
             }
-            if (engineAvailable) engine.SetOption(name, value);
+
+            string sendLine = (value == null) ? ("setoption name " + name) : ("setoption name " + name + " value " + value);
+            lock (optLock) { optionHistory.Add(sendLine); }
+            UciEngine e = engine;
+            if (EngineUsable()) e.Send(sendLine);
+            else Log("setoption queued: " + sendLine);
         }
 
         static void OnPosition(string line, string[] tok)
         {
             Board b = null;
+            bool fenOk = true;
             int idx = 1;
             if (idx < tok.Length && tok[idx] == "startpos")
             {
@@ -365,7 +822,7 @@ namespace HumanProxy
                 idx++;
                 while (idx < tok.Length && tok[idx] != "moves") { if (sb.Length > 0) sb.Append(' '); sb.Append(tok[idx]); idx++; }
                 b = Board.FromFen(sb.ToString());
-                if (b == null) { Log("bad fen: " + sb); b = board.Clone(); }
+                if (b == null) { Log("bad fen (not forwarded): " + sb); fenOk = false; b = board.Clone(); }
             }
             else
             {
@@ -388,7 +845,13 @@ namespace HumanProxy
             board = b;
             history.Clear();
             history.AddRange(hist);
-            if (engineAvailable) engine.Send(line);
+            UciEngine e = engine;
+            if (EngineUsable())
+            {
+                // 坏 FEN 不原样转发给引擎(否则 Pikafish 会因非法 FEN 直接退出)
+                if (fenOk) e.Send(line);
+                else e.Send("position fen " + b.ToFen());
+            }
         }
 
         static void OnGo(string line, string[] tok)
@@ -398,25 +861,34 @@ namespace HumanProxy
             if (searchThread != null && searchThread.IsAlive)
             {
                 Log("go received while searching -> implicit stop");
-                if (engineAvailable) engine.StopSearch();
-                searchThread.Join(3000);
+                UciEngine e = engine;
+                if (EngineUsable()) e.StopSearch();
+                searchThread.Join(500);
             }
 
-            if (cfg.Passthrough || !engineAvailable)
+            string goLine = line;
+            searchThread = new Thread(delegate()
             {
-                searchThread = new Thread(delegate() { PassthroughSearch(line, go); });
-            }
-            else
-            {
-                searchThread = new Thread(delegate() { HumanSearch(line, go); });
-            }
+                try
+                {
+                    initDone.Wait();
+                    if (cfg.Passthrough || !EngineUsable()) PassthroughSearch(goLine, go);
+                    else HumanSearch(goLine, go);
+                }
+                catch (Exception ex)
+                {
+                    Log("search error: " + ex);
+                    try { FallbackReply("search-error"); } catch { }
+                }
+            });
             searchThread.IsBackground = true;
             searchThread.Start();
         }
 
         static void OnStop()
         {
-            if (engineAvailable) engine.StopSearch();
+            UciEngine e = engine;
+            if (EngineUsable()) e.StopSearch();
         }
 
         static void Reply(Move m, string mode)
@@ -436,17 +908,19 @@ namespace HumanProxy
                 FallbackReply("passthrough-nogine");
                 return;
             }
-            engine.ResetSearch(1);
-            if (lastMultiPv != 1) { engine.SetOption("MultiPV", "1"); lastMultiPv = 1; }
+            UciEngine e = engine;
+            e.ResetSearch(1);
+            if (lastMultiPv != 1) { e.SetOption("MultiPV", "1"); lastMultiPv = 1; }
             string cmd = goLine;
             int guardMs = 0;
             if (go.MoveTime > 0) guardMs = go.MoveTime + 3000;
             else if (go.WTime > 0 || go.BTime > 0) guardMs = 60000;
             else if (go.Depth > 0 || go.Nodes > 0) guardMs = 30000;
             if (go.Depth > 0 || go.Nodes > 0) cmd = goLine + " movetime 30000";
-            engine.Send(cmd);
-            bool ok = engine.WaitBestMove(guardMs > 0 ? guardMs : 3600000);
-            string bm = engine.LastBestMove;
+            e.Send("position fen " + board.ToFen());
+            e.Send(cmd);
+            bool ok = e.WaitBestMove(guardMs > 0 ? guardMs : 3600000);
+            string bm = e.LastBestMove;
             Move m;
             if (ok && Move.TryParse(bm, out m) && Board.IsLegal(board, m)) Reply(m, "passthrough");
             else FallbackReply("passthrough-timeout");
@@ -458,9 +932,15 @@ namespace HumanProxy
             if (legal.Count == 0) { Reply(Move.Null, "nomoves"); return; }
 
             EnsureEngine();
+            if (!EngineUsable())
+            {
+                FallbackReply("human-nogine");
+                return;
+            }
+            UciEngine e = engine;
             int K = cfg.MultiPv;
-            engine.ResetSearch(K);
-            if (lastMultiPv != K) { engine.SetOption("MultiPV", K.ToString(CultureInfo.InvariantCulture)); lastMultiPv = K; }
+            e.ResetSearch(K);
+            if (lastMultiPv != K) { e.SetOption("MultiPV", K.ToString(CultureInfo.InvariantCulture)); lastMultiPv = K; }
 
             int budget = TimeManager.Compute(go, board.Side, legal.Count, cfg.MoveOverhead, cfg.TimeJitter, decider.Rng);
             string cmd;
@@ -476,20 +956,22 @@ namespace HumanProxy
                 if (go.Depth > 0 || go.Nodes > 0) cmd = goLine + " movetime 30000";
                 waitMs = 3600000;
             }
-            engine.Send(cmd);
-            bool ok = engine.WaitBestMove(waitMs);
+            // 每次搜索前同步当前局面, 避免 position 早到/重启后丢失
+            e.Send("position fen " + board.ToFen());
+            e.Send(cmd);
+            bool ok = e.WaitBestMove(waitMs);
             if (!ok)
             {
-                engine.StopSearch();
-                engine.WaitBestMove(1500);
+                e.StopSearch();
+                e.WaitBestMove(1500);
             }
 
-            Snapshot snap = engine.TakeSnapshot();
+            Snapshot snap = e.TakeSnapshot();
             Decision d = decider.Decide(board, snap, history, legal);
             if (d == null)
             {
                 Move fb;
-                if (Move.TryParse(engine.LastBestMove, out fb) && Board.IsLegal(board, fb)) Reply(fb, "engine-fallback");
+                if (Move.TryParse(e.LastBestMove, out fb) && Board.IsLegal(board, fb)) Reply(fb, "engine-fallback");
                 else Reply(legal[0], "legal-fallback");
                 return;
             }
@@ -547,12 +1029,20 @@ namespace HumanProxy
             {
                 if (searchThread != null && searchThread.IsAlive)
                 {
-                    if (engineAvailable) engine.StopSearch();
-                    searchThread.Join(1500);
+                    UciEngine e = engine;
+                    if (EngineUsable()) e.StopSearch();
+                    searchThread.Join(1200);
                 }
             }
             catch { }
-            if (engine != null) engine.Shutdown();
+            try
+            {
+                UciEngine e = engine;
+                if (e != null) e.Shutdown();
+            }
+            catch { }
+            Log("exit");
+            FlushLog(150);
         }
 
         static int Diag(string exeDir)
@@ -578,5 +1068,39 @@ namespace HumanProxy
             }
             return 0;
         }
+    }
+
+    internal static class Native
+    {
+        public const int STD_INPUT_HANDLE = -10;
+        public const int STD_OUTPUT_HANDLE = -11;
+        public const int STD_ERROR_HANDLE = -12;
+        public const uint HANDLE_FLAG_INHERIT = 0x1;
+        public const uint DUPLICATE_SAME_ACCESS = 0x2;
+        public const uint FILE_TYPE_PIPE = 0x3;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GetStdHandle(int nStdHandle);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetHandleInformation(IntPtr hObject, out uint lpdwFlags);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool DuplicateHandle(IntPtr hSourceProcessHandle, IntPtr hSourceHandle,
+            IntPtr hTargetProcessHandle, out IntPtr lpTargetHandle, uint dwDesiredAccess,
+            bool bInheritHandle, uint dwOptions);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint GetFileType(IntPtr hFile);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool PeekNamedPipe(IntPtr hNamedPipe, IntPtr lpBuffer, uint nBufferSize,
+            IntPtr lpBytesRead, out uint lpTotalBytesAvail, IntPtr lpBytesLeftThisMessage);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead,
+            out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite,
+            out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
     }
 }

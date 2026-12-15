@@ -309,6 +309,11 @@ namespace HumanProxy
             return readyEvt.Wait(timeoutMs);
         }
 
+        public string[] GetOptionLines()
+        {
+            lock (stateLock) { return OptionLines.ToArray(); }
+        }
+
         public void SetOption(string name, string value)
         {
             if (value == null) Send("setoption name " + name);
