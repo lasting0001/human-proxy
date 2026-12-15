@@ -13,7 +13,7 @@ namespace HumanProxy
     public static class Program
     {
         public const string AppName = "human-proxy";
-        public const string Version = "0.1.1";
+        public const string Version = "0.1.2";
 
         static ProxyConfig cfg;
         static OpeningBook book;
@@ -899,6 +899,28 @@ namespace HumanProxy
             Trace("reply " + s + " mode=" + mode);
         }
 
+        // 思考过程 info 透传: 引擎搜索期间的 info(depth/score/pv/...) 原样转给棋软
+        // ticket 防串轮: 旧搜索线程收尾时不会关掉新搜索的透传, 也不会把旧 info 写给棋软
+        static long infoTicketSeq;
+        static long InfoForwardOn(UciEngine e)
+        {
+            long ticket = Interlocked.Increment(ref infoTicketSeq);
+            if (e == null) return ticket;
+            e.InfoSink = delegate(string s)
+            {
+                if (e.ForwardInfo && e.InfoToken == ticket) Write(s);
+            };
+            e.InfoToken = ticket;
+            e.ForwardInfo = true;
+            return ticket;
+        }
+
+        static void InfoForwardOff(UciEngine e, long ticket)
+        {
+            if (e == null) return;
+            if (e.InfoToken == ticket) e.ForwardInfo = false;
+        }
+
         /// 直通模式: 引擎说什么就是什么
         static void PassthroughSearch(string goLine, GoParams go)
         {
@@ -917,9 +939,15 @@ namespace HumanProxy
             else if (go.WTime > 0 || go.BTime > 0) guardMs = 60000;
             else if (go.Depth > 0 || go.Nodes > 0) guardMs = 30000;
             if (go.Depth > 0 || go.Nodes > 0) cmd = goLine + " movetime 30000";
-            e.Send("position fen " + board.ToFen());
-            e.Send(cmd);
-            bool ok = e.WaitBestMove(guardMs > 0 ? guardMs : 3600000);
+            long infoTicket = InfoForwardOn(e);
+            bool ok;
+            try
+            {
+                e.Send("position fen " + board.ToFen());
+                e.Send(cmd);
+                ok = e.WaitBestMove(guardMs > 0 ? guardMs : 3600000);
+            }
+            finally { InfoForwardOff(e, infoTicket); }
             string bm = e.LastBestMove;
             Move m;
             if (ok && Move.TryParse(bm, out m) && Board.IsLegal(board, m)) Reply(m, "passthrough");
@@ -957,14 +985,20 @@ namespace HumanProxy
                 waitMs = 3600000;
             }
             // 每次搜索前同步当前局面, 避免 position 早到/重启后丢失
-            e.Send("position fen " + board.ToFen());
-            e.Send(cmd);
-            bool ok = e.WaitBestMove(waitMs);
-            if (!ok)
+            long infoTicket = InfoForwardOn(e);
+            bool ok;
+            try
             {
-                e.StopSearch();
-                e.WaitBestMove(1500);
+                e.Send("position fen " + board.ToFen());
+                e.Send(cmd);
+                ok = e.WaitBestMove(waitMs);
+                if (!ok)
+                {
+                    e.StopSearch();
+                    e.WaitBestMove(1500);
+                }
             }
+            finally { InfoForwardOff(e, infoTicket); }
 
             Snapshot snap = e.TakeSnapshot();
             Decision d = decider.Decide(board, snap, history, legal);

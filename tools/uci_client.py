@@ -269,12 +269,22 @@ def cmd_smoke(args):
 
     # 正常搜索
     e.send('position startpos')
+    mark = len(e.lines)
     e.send('go movetime 300')
     line = e.read_until('bestmove', 15)
     ok &= chk('go -> bestmove', line is not None, line or '')
     if line:
         mv = parse_uci(line.split()[1])
         ok &= chk('bestmove legal', mv in xq.legal(xq.new_board(), xq.RED), line)
+
+    # 思考过程 info 透传(深度/评分/PV, 且不泄露 multipv 副变)
+    infos = [x for x in e.lines[mark:] if x.startswith('info ') and ' depth ' in x
+             and ' score ' in x and ' pv ' in x]
+    ok &= chk('go -> info during search', len(infos) >= 1, '%d info lines' % len(infos))
+    ok &= chk('info only multipv 1', all((' multipv ' not in x) or (' multipv 1 ' in x) for x in infos))
+    ok &= chk('info has score+pv', any((' score cp ' in x or ' score mate ' in x) and ' pv ' in x for x in infos))
+    if infos:
+        print('         sample: ' + infos[-1][:120])
 
     # stop 语义
     e.send('position startpos')

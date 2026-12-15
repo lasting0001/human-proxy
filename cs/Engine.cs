@@ -58,6 +58,11 @@ namespace HumanProxy
         Snapshot bestPartial;
         public int LastInfoDepth;
 
+        // 搜索过程 info 透传给棋软(思考中显示深度/评分/PV); 仅在代理当前这轮搜索期间打开
+        public volatile bool ForwardInfo;
+        public volatile Action<string> InfoSink;
+        public long InfoToken;
+
         public Action<string> Log;
 
         public bool Alive { get { return alive; } }
@@ -274,6 +279,19 @@ namespace HumanProxy
                     if (complete) lastComplete = s;
                     if (bestPartial == null || s.Count > bestPartial.Count || (s.Count == bestPartial.Count && s.Depth > bestPartial.Depth))
                         bestPartial = s;
+                }
+            }
+
+            // 只透传主变(multipv 1 / 无 multipv)的原始 info 行, 保留 depth/score/nodes/nps/hashfull/time/pv 等全部字段
+            if (ForwardInfo && multipv <= 1)
+            {
+                Action<string> sink = InfoSink;
+                if (sink != null)
+                {
+                    // 归一化成单主变格式(与引擎默认 MultiPV=1 输出一致): 去掉 " multipv 1 "
+                    string fwd = (multipv == 1 && line.IndexOf(" multipv 1 ", StringComparison.Ordinal) >= 0)
+                        ? line.Replace(" multipv 1 ", " ") : line;
+                    try { sink(fwd); } catch { }
                 }
             }
         }
