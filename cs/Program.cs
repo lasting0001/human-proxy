@@ -39,7 +39,7 @@ namespace HumanProxy
     public static class Program
     {
         public const string AppName = "human-proxy";
-        public const string Version = "0.1.4";
+        public const string Version = "0.1.5";
 
         // 距棋软硬时限保留的冗余(ms): 搜索+额外延时都必须在此之前收尾
         public const int TimeReserveMs = 300;

@@ -21,8 +21,8 @@
 
 ## 快速开始
 
-1. 把 `dist\human-proxy.exe` 放到任意目录（建议与引擎同级或同级 `内置引擎\`）。
-2. 棋软里添加 UCI 引擎，路径指向 `human-proxy.exe`。
+1. 下载 `human-proxy-v0.1.5.zip` 并解压到任意目录（内含 `human-proxy.exe`、`human-proxy.ini`、内置 Pikafish 引擎与权重、`使用说明.txt`，解压即用，无需再配置引擎路径）。
+2. 棋软里添加 UCI 引擎，路径指向解压目录里的 `human-proxy.exe`。
 3. 引擎设置里可见 `HumanProxy / HumanLevel / HumanStyle / HumanNoise` 四个拟人参数、`EngineDepth / ResponseDelayMinMs / ResponseDelayMaxMs` 三个出招控制参数，以及内置引擎的全部原厂选项。
 4. 引擎路径可用 ini 的 `[engine] Path` 或 UCI 选项 `HumanEnginePath` 指定（不给则自动在 exe 同目录、`内置引擎\`、上级目录查找 `Pikafish*.exe`）。
 
